@@ -72,6 +72,7 @@ struct LeaguesView: View {
 
     private func leagueCard(_ league: LeagueRow) -> some View {
         let isOwner = league.ownerId == store.user?.id
+        let memberCount = store.leagueMembers[league.id]?.count ?? league.memberCount ?? 0
         return VStack(alignment: .leading, spacing: 8) {
             HStack {
                 Text(league.name)
@@ -94,7 +95,7 @@ struct LeaguesView: View {
                     .lineLimit(2)
             }
             HStack(spacing: 14) {
-                Label("\(league.memberCount) members", systemImage: "person.2")
+                Label("\(memberCount) members", systemImage: "person.2")
                 if isOwner {
                     Label("Owner", systemImage: "crown")
                         .foregroundStyle(theme.highlight)

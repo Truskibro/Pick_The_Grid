@@ -84,6 +84,9 @@ final class SupabaseService {
         let (data, response) = try await URLSession.shared.data(for: activeRequest)
         let http = response as! HTTPURLResponse
         guard (200..<300).contains(http.statusCode) else {
+            #if DEBUG
+            print("[PTG] HTTP \(http.statusCode) for \(request.url?.absoluteString ?? "?") body=\(String(data: data, encoding: .utf8) ?? "?")")
+            #endif
             throw SupabaseError.http(http.statusCode, Self.errorMessage(from: data))
         }
         return (data, http)

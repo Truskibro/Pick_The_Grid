@@ -104,7 +104,9 @@ struct LeagueRow: Codable, Identifiable {
     let description: String?
     let visibility: String
     let joinCode: String
-    let memberCount: Int
+    /// The table has no member_count column — member counts come from the
+    /// league_members fetch (store.leagueMembers).
+    let memberCount: Int?
     let createdAt: String?
     let seriesId: String?
 }

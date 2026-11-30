@@ -260,7 +260,7 @@ struct ChallengesView: View {
                                 Text(league.name)
                                     .font(.subheadline.weight(.semibold))
                                     .foregroundStyle(AppColors.text)
-                                Text("\(league.memberCount) members")
+                                Text("\(league.memberCount ?? 0) members")
                                     .font(.caption2)
                                     .foregroundStyle(AppColors.textSecondary)
                             }

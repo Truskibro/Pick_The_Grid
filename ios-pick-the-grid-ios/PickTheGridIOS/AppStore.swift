@@ -231,14 +231,21 @@ final class AppStore {
         var loadedRaces: [Race] = F1_FALLBACK_RACES
         var loadedResults: [String: RaceResult] = [:]
 
+        // Each table is fetched independently so one mismatched table
+        // (the live drivers table has fewer columns than the bundled model)
+        // cannot abort the races / results fetches.
         do {
             let t: [Team] = try await supabase.select("teams", query: ["order": "name"])
-            let d: [Driver] = try await supabase.select("drivers", query: ["order": "championship_points.desc"])
+            if !t.isEmpty { loadedTeams = t }
+        } catch { }
+        do {
+            // No order clause: the live table has no championship_points column.
+            let d: [Driver] = try await supabase.select("drivers")
+            if !d.isEmpty { loadedDrivers = d }
+        } catch { }
+        do {
             let r: [Race] = try await supabase.select("races", query: ["order": "race_date"])
             let res: [RaceResult] = try await supabase.select("race_results", query: [String: String]())
-
-            if !t.isEmpty { loadedTeams = t }
-            if !d.isEmpty { loadedDrivers = d }
             if !r.isEmpty {
                 // Prefer DB rows; fill missing sprint schedule from the bundled calendar.
                 let fallback = Dictionary(uniqueKeysWithValues: F1_FALLBACK_RACES.map { ($0.id, $0) })
@@ -256,7 +263,7 @@ final class AppStore {
             }
             for result in res { loadedResults[result.raceId] = result }
         } catch {
-            // Offline / unreachable: fall through to the bundled constants.
+            // Races / results unreachable: fall through to the bundled constants.
         }
 
         // Live status for bundled fallback rows (matching updateRaceStatuses).
@@ -453,7 +460,9 @@ final class AppStore {
             }
 
             let idList = memberLeagueIds.map { "\"\($0)\"" }.joined(separator: ",")
-            let orFilter = idList.isEmpty ? "visibility.eq.public" : "or(id.in.(\(idList)),visibility.eq.public)"
+            // PostgREST: the filter value under the `or` query key is the logic
+            // tree itself — no second "or(" prefix (that 400s with PGRST100).
+            let orFilter = idList.isEmpty ? "visibility.eq.public" : "(id.in.(\(idList)),visibility.eq.public)"
             let rows: [LeagueRow] = try await supabase.select(
                 "leagues",
                 query: [
@@ -465,6 +474,9 @@ final class AppStore {
             leagues = rows
             await loadLeagueMembers()
         } catch {
+            #if DEBUG
+            print("[PTG] loadLeaguesAndPoints error: \(error)")
+            #endif
             // Keep cache on failure.
         }
     }
@@ -502,6 +514,9 @@ final class AppStore {
             for key in map.keys { map[key]?.sort { $0.points > $1.points } }
             leagueMembers = map
         } catch {
+            #if DEBUG
+            print("[PTG] loadLeagueMembers error: \(error)")
+            #endif
             // Keep cache.
         }
     }
@@ -518,7 +533,6 @@ final class AppStore {
                 "description": description,
                 "visibility": isPrivate ? "private" : "public",
                 "join_code": code,
-                "member_count": 1,
                 "series_id": seriesId,
             ]
         )
