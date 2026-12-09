@@ -220,6 +220,10 @@ export const [AchievementProvider, useAchievements] = createContextHook(() => {
   const stateRef = useRef<AchievementState>(state);
   stateRef.current = state;
 
+  // Achievement-sync storm guards (see the sync effect below).
+  const lastSyncedRef = useRef<Map<string, string>>(new Map());
+  const syncInFlightRef = useRef<{ active: boolean; pending: boolean }>({ active: false, pending: false });
+
   // Auth gate: only evaluate/unlock when the user is signed in.
   const isAuthenticated = !isGuest && !!profile && profile.id !== 'guest';
   const authRef = useRef(isAuthenticated);
@@ -366,9 +370,26 @@ export const [AchievementProvider, useAchievements] = createContextHook(() => {
 
     if (!isSupabaseConfigured || !profile?.id || profile.id === 'guest') return;
 
+    // Anti-storm guards. The sync below used to re-upload every achievement
+    // row on every state identity change; when an evaluated value oscillated
+    // (e.g. cached vs freshly-fetched race data), that became a continuous
+    // ~30-upsert write loop that froze the whole app. Two guards fix it:
+    //   1. never run two syncs concurrently (a change arriving mid-sync
+    //      schedules exactly one follow-up run),
+    //   2. skip any achievement whose content fingerprint was already
+    //      successfully written (updated_at is excluded from the hash).
+    const syncInFlight = syncInFlightRef.current;
+    if (syncInFlight.active) {
+      // A sync is already running; schedule exactly one follow-up so the
+      // change that arrived mid-flight is not lost.
+      syncInFlight.pending = true;
+      return;
+    }
+    syncInFlight.active = true;
+
     const currentState = stateRef.current;
 
-    const upsertAll = async () => {
+    const runUpserts = async () => {
       try {
         const { data: sessionData } = await supabase.auth.getSession();
         if (!sessionData?.session?.user) {
@@ -385,8 +406,23 @@ export const [AchievementProvider, useAchievements] = createContextHook(() => {
       // without the column so achievements still sync.
       let includeSeasonInstances = true;
 
+      let syncedCount = 0;
+      let skippedCount = 0;
+
       for (const [achievementId, progress] of Object.entries(currentState)) {
         if (!progress) continue;
+
+        // Content fingerprint (no updated_at): skip rows already written.
+        const fingerprint = JSON.stringify([
+          progress.unlockedTiers ?? [],
+          progress.currentValue ?? 0,
+          progress.unlockedAt ?? {},
+          progress.seasonInstances ?? null,
+        ]);
+        if (lastSyncedRef.current.get(achievementId) === fingerprint) {
+          skippedCount++;
+          continue;
+        }
 
         const basePayload = {
           user_id: profile.id,
@@ -405,6 +441,11 @@ export const [AchievementProvider, useAchievements] = createContextHook(() => {
             onConflict: 'user_id,achievement_id',
           });
 
+          if (!error) {
+            lastSyncedRef.current.set(achievementId, fingerprint);
+            syncedCount++;
+          }
+
           if (error) {
             // If the error is about the season_instances column, retry without it.
             const msg = error.message ?? '';
@@ -418,10 +459,14 @@ export const [AchievementProvider, useAchievements] = createContextHook(() => {
               const { error: retryError } = await supabase
                 .from('user_achievements')
                 .upsert(basePayload, { onConflict: 'user_id,achievement_id' });
-              if (retryError && (retryError.code === '401' || retryError.message?.includes('JWT') || retryError.message?.includes('expired'))) {
-                console.log('[Achievements] Auth error, stopping sync:', retryError.message);
-                return;
+              if (retryError) {
+                if (retryError.code === '401' || retryError.message?.includes('JWT') || retryError.message?.includes('expired')) {
+                  console.log('[Achievements] Auth error, stopping sync:', retryError.message);
+                  return;
+                }
+                lastSyncedRef.current.set(achievementId, fingerprint);
               }
+              syncedCount++;
               continue;
             }
             if (error.code === '401' || msg.includes('JWT') || msg.includes('expired')) {
@@ -436,8 +481,23 @@ export const [AchievementProvider, useAchievements] = createContextHook(() => {
           }
         }
       }
+
+      if (syncedCount > 0) {
+        console.log(`[Achievements] Synced ${syncedCount} achievement rows (${skippedCount} unchanged, skipped)`);
+      }
     };
 
+    const upsertAll = async () => {
+      try {
+        await runUpserts();
+      } finally {
+        syncInFlightRef.current.active = false;
+        if (syncInFlightRef.current.pending) {
+          syncInFlightRef.current.pending = false;
+          void upsertAll();
+        }
+      }
+    };
     void upsertAll();
   }, [state, isLoaded, profile?.id]);
 
