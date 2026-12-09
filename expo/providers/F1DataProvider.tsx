@@ -140,6 +140,7 @@ async function fetchRaces(): Promise<Race[]> {
     const { data, error } = await supabase
       .from('races')
       .select('*')
+      .eq('series_id', 'f1')
       .order('race_date');
 
     if (error || !data || data.length === 0) {

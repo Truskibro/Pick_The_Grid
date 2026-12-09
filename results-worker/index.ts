@@ -1,7 +1,15 @@
 /**
- * Results Worker — automatically finds race results and populates the app's
- * `race_results` table in Supabase, so scoring, leaderboards and result
- * screens stay current with no manual entry.
+ * Results Worker — keeps the app's data current with no manual entry.
+ *
+ * Results sync (every 15 min, `/cron/sync-results`):
+ *   Finds finished races in the `races` table and populates `race_results`
+ *   in Supabase, so scoring, leaderboards and result screens stay current.
+ *
+ * Schedule sync (daily, `/cron/sync-schedule`):
+ *   Pulls the season calendar for the current and next season from the same
+ *   sources and inserts any missing `races` rows — so when a new season is
+ *   published (or a new year rolls over), the app picks it up automatically
+ *   and results sync starts covering it too.
  *
  * Sources:
  *  - F1: jolpica-ergast (https://api.jolpi.ca/ergast/f1) — mirrors the Ergast
@@ -28,6 +36,8 @@ interface RaceRow {
   round: number;
   name: string;
   location: string;
+  country?: string | null;
+  country_flag?: string | null;
   race_date: string;
   race_time: string | null;
   status: string | null;
@@ -47,9 +57,45 @@ interface ClassificationEntry {
 
 const RACE_END_BUFFER_MIN = 180; // assume a race is final 3h after its start time
 
-const SUPABASE_ANON_SAFE_HEADERS = {
-  "Content-Type": "application/json",
+// ---------------------------------------------------------------------------
+// Country helpers (schedule ingestion)
+// ---------------------------------------------------------------------------
+
+function isoToFlag(iso: string): string {
+  const code = iso.toUpperCase();
+  if (!/^[A-Z]{2}$/.test(code)) return "🏁";
+  return String.fromCodePoint(...[...code].map((c) => 0x1f1e6 + c.charCodeAt(0) - 65));
+}
+
+// jolpica reports full country names; the app stores a flag emoji.
+const COUNTRY_FLAGS: Record<string, string> = {
+  australia: "🇦🇺", china: "🇨🇳", japan: "🇯🇵", usa: "🇺🇸", "united states": "🇺🇸",
+  canada: "🇨🇦", spain: "🇪🇸", monaco: "🇲🇨", france: "🇫🇷", hungary: "🇭🇺",
+  netherlands: "🇳🇱", italy: "🇮🇹", germany: "🇩🇪", brazil: "🇧🇷", mexico: "🇲🇽",
+  azerbaijan: "🇦🇿", singapore: "🇸🇬", "united arab emirates": "🇦🇪", belgium: "🇧🇪",
+  austria: "🇦🇹", qatar: "🇶🇦", "saudi arabia": "🇸🇦", portugal: "🇵🇹", uk: "🇬🇧",
+  "united kingdom": "🇬🇧", argentina: "🇦🇷", malaysia: "🇲🇾", indonesia: "🇮🇩",
+  thailand: "🇹🇭", india: "🇮🇳", "south korea": "🇰🇷", "new zealand": "🇳🇿",
+  turkey: "🇹🇷", vietnam: "🇻🇳", russia: "🇷🇺", morocco: "🇲🇦", croatia: "🇭🇷",
+  "san marino": "🇸🇲", switzerland: "🇨🇭", sweden: "🇸🇪", "south africa": "🇿🇦",
 };
+
+function countryFlag(name: string): string {
+  return COUNTRY_FLAGS[normalizeName(name)] ?? "🏁";
+}
+
+// Pulselive reports ISO-3166 alpha-2 codes.
+const ISO_COUNTRY: Record<string, string> = {
+  th: "Thailand", br: "Brazil", us: "USA", es: "Spain", fr: "France", hu: "Hungary",
+  it: "Italy", cz: "Czechia", nl: "Netherlands", de: "Germany", gb: "United Kingdom",
+  ar: "Argentina", jp: "Japan", id: "Indonesia", au: "Australia", my: "Malaysia",
+  qa: "Qatar", pt: "Portugal", mx: "Mexico", in: "India", at: "Austria",
+  sa: "Saudi Arabia", ae: "UAE", za: "South Africa", kr: "South Korea", nz: "New Zealand",
+};
+
+// ---------------------------------------------------------------------------
+// Supabase REST helpers
+// ---------------------------------------------------------------------------
 
 type Json = Record<string, unknown>;
 
@@ -64,10 +110,6 @@ function json(body: unknown, status = 200): Response {
   });
 }
 
-// ---------------------------------------------------------------------------
-// Supabase REST helpers
-// ---------------------------------------------------------------------------
-
 async function sbFetch(
   env: Env,
   method: string,
@@ -79,7 +121,7 @@ async function sbFetch(
     headers: {
       apikey: env.SUPABASE_SERVICE_KEY,
       Authorization: `Bearer ${env.SUPABASE_SERVICE_KEY}`,
-      ...SUPABASE_ANON_SAFE_HEADERS,
+      "Content-Type": "application/json",
       Prefer: "return=minimal",
     },
     body: body === undefined ? undefined : JSON.stringify(body),
@@ -93,7 +135,221 @@ async function sbFetch(
 }
 
 // ---------------------------------------------------------------------------
-// F1 — jolpica-ergast
+// Schedule ingestion — new seasons appear automatically
+// ---------------------------------------------------------------------------
+
+function normalizeName(name: string): string {
+  return name
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase()
+    .trim();
+}
+
+function seasonScopedId(series: "f1" | "motogp", season: number, round: number): string {
+  return `${series}-${season}-r${String(round).padStart(2, "0")}`;
+}
+
+/**
+ * Insert a calendar row (or heal the sprint flag on the row it matches).
+ * Legacy hand-entered rows use short ids ("r01" F1, "m01" MotoGP): the first
+ * ingested season reuses them so client-side saved predictions keep working;
+ * later seasons get year-scoped ids so they can never collide.
+ */
+async function upsertScheduleRace(
+  env: Env,
+  series: "f1" | "motogp",
+  season: number,
+  round: number,
+  row: Omit<RaceRow, "id" | "round" | "status" | "winner" | "series_id">,
+): Promise<"inserted" | "healed" | "exists" | "failed"> {
+  const prefix = series === "f1" ? "r" : "m";
+  const legacyId = `${prefix}${String(round).padStart(2, "0")}`;
+
+  const patchSprintFlag = async (target: RaceRow): Promise<"healed" | "exists"> => {
+    if (row.has_sprint && !target.has_sprint) {
+      const patched = await sbFetch(env, "PATCH", `races?id=eq.${target.id}`, {
+        has_sprint: true,
+      });
+      return patched.ok ? "healed" : "exists";
+    }
+    return "exists";
+  };
+
+  const legacyRes = await sbFetch(env, "GET", `races?id=eq.${legacyId}&select=*`);
+  if (legacyRes.ok) {
+    const rows = (legacyRes.data ?? []) as RaceRow[];
+    if (rows.length > 0) {
+      if ((rows[0].race_date ?? "").startsWith(String(season))) {
+        return patchSprintFlag(rows[0]);
+      }
+      // Legacy id belongs to another season — fall through to a scoped id.
+    } else {
+      // Legacy id is free: use it (keeps the current season's ids aligned
+      // with the ids the apps already store in predictions).
+      const insert = await sbFetch(env, "POST", "races", {
+        ...row,
+        id: legacyId,
+        round,
+        status: "upcoming",
+        winner: null,
+        series_id: series,
+      });
+      if (!insert.ok) {
+        console.error("schedule insert failed", series, season, round, insert.status, JSON.stringify(insert.data ?? {}));
+      }
+      return insert.ok ? "inserted" : "failed";
+    }
+  }
+
+  const scopedId = seasonScopedId(series, season, round);
+  const scopedRes = await sbFetch(env, "GET", `races?id=eq.${scopedId}&select=*`);
+  if (scopedRes.ok) {
+    const rows = (scopedRes.data ?? []) as RaceRow[];
+    if (rows.length > 0) return patchSprintFlag(rows[0]);
+  }
+
+  const insert = await sbFetch(env, "POST", "races", {
+    ...row,
+    id: scopedId,
+    round,
+    status: "upcoming",
+    winner: null,
+    series_id: series,
+  });
+  if (!insert.ok) {
+    console.error("schedule insert failed", series, season, round, insert.status, JSON.stringify(insert.data ?? {}));
+  }
+  return insert.ok ? "inserted" : "failed";
+}
+
+async function syncF1Schedule(env: Env, season: number): Promise<{ inserted: number; healed: number; failed: number; source: number }> {
+  const res = await fetch(`https://api.jolpi.ca/ergast/f1/${season}.json?limit=40`, {
+    headers: { "User-Agent": "pick-the-grid-results-worker/1.0" },
+  });
+  if (!res.ok) return { inserted: 0, healed: 0, failed: 0, source: 0 }; // season not published yet
+  let races: Json[] = [];
+  try {
+    const data = (await res.json()) as Json;
+    const mr = data.MRData as Json | undefined;
+    const table = mr?.RaceTable as Json | undefined;
+    races = (table?.Races as Json[] | undefined) ?? [];
+  } catch {
+    return { inserted: 0, healed: 0, failed: 0, source: 0 };
+  }
+
+  let inserted = 0;
+  let healed = 0;
+  let failed = 0;
+  for (const [idx, r] of races.entries()) {
+    const round = Number(r.round) || idx + 1;
+    const raceDate = String(r.date ?? "");
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(raceDate)) continue;
+    const time = typeof r.time === "string" && /^\d{2}:\d{2}/.test(r.time) ? r.time.slice(0, 5) : null;
+    const circuit = r.Circuit as Json | undefined;
+    const loc = circuit?.Location as Json | undefined;
+    const country = String(loc?.country ?? "");
+    const result = await upsertScheduleRace(env, "f1", season, round, {
+      name: String(r.raceName ?? `Round ${round}`),
+      location: String(loc?.locality ?? ""),
+      country,
+      country_flag: countryFlag(country),
+      race_date: raceDate,
+      race_time: time,
+      has_sprint: !!r.Sprint,
+    });
+    if (result === "inserted") inserted++;
+    if (result === "healed") healed++;
+    if (result === "failed") failed++;
+  }
+  return { inserted, healed, failed, source: races.length };
+}
+
+async function syncMotoGPSchedule(env: Env, season: number): Promise<{ inserted: number; healed: number; failed: number; source: number; status?: number }> {
+  const res = await fetch(
+    `https://api.motogp.pulselive.com/motogp/v1/events?seasonYear=${season}&test=false`,
+    {
+      headers: {
+        "User-Agent": "pick-the-grid-results-worker/1.0",
+        Accept: "application/json",
+      },
+    },
+  );
+  if (!res.ok) return { inserted: 0, healed: 0, failed: 0, source: 0, status: res.status };
+  let events: Json[] = [];
+  try {
+    events = (await res.json()) as Json[];
+  } catch {
+    return { inserted: 0, healed: 0, failed: 0, source: 0 };
+  }
+
+  // Only real Grand Prix events (the calendar also contains tests, media
+  // days and team presentations).
+  const gps = events
+    .filter((e) => String(e.kind ?? "").toUpperCase() === "GP")
+    .sort((a, b) => String(a.date_start ?? "").localeCompare(String(b.date_start ?? "")));
+
+  let inserted = 0;
+  let healed = 0;
+  let failed = 0;
+  for (const [idx, e] of gps.entries()) {
+    const round = idx + 1;
+    const raceDate = String(e.date_end ?? "").slice(0, 10); // race day = last day
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(raceDate)) continue;
+
+    // Best-known race time: the start of the last day of the event,
+    // converted to UTC (HH:MM). The results sync matches events by date, so
+    // an approximate time is safe — it is only used for locks and display.
+    const schedule = e.schedule as Json | undefined;
+    const options = (schedule?.options as Json[] | undefined) ?? [];
+    const lastDay = options.length > 0 ? options[options.length - 1] : null;
+    const startTime = String(lastDay?.dateStart ?? "");
+    let time: string | null = null;
+    if (startTime) {
+      const d = new Date(startTime);
+      if (!Number.isNaN(d.getTime())) time = d.toISOString().slice(11, 16);
+    }
+
+    const iso = String(e.country ?? "").toUpperCase();
+    const country = ISO_COUNTRY[iso] ?? iso;
+
+    const circuit = e.circuit as Json | undefined;
+    const result = await upsertScheduleRace(env, "motogp", season, round, {
+      name: String(e.name ?? `Grand Prix ${round}`).trim(),
+      location: String(circuit?.name ?? e.place ?? ""),
+      country,
+      country_flag: isoToFlag(iso),
+      race_date: raceDate,
+      race_time: time,
+      has_sprint: true, // every modern MotoGP weekend has a sprint
+    });
+    if (result === "inserted") inserted++;
+    if (result === "healed") healed++;
+    if (result === "failed") failed++;
+  }
+  return { inserted, healed, failed, source: gps.length };
+}
+
+
+async function runScheduleSync(env: Env): Promise<Response> {
+  const now = new Date();
+  const years = [now.getUTCFullYear(), now.getUTCFullYear() + 1];
+  const out: Json = {};
+  for (const y of years) {
+    const f1 = await syncF1Schedule(env, y);
+    const motogp = await syncMotoGPSchedule(env, y);
+    out[String(y)] = { f1, motogp };
+    if (motogp.source === 0 && motogp.status) {
+      out.motogpSourceStatus = motogp.status;
+    }
+  }
+  // Missing seasons are normal (a next calendar may not be published yet),
+  // so this never reports failure.
+  return json({ ok: true, at: now.toISOString(), ...out });
+}
+
+// ---------------------------------------------------------------------------
+// Results — F1 (jolpica-ergast)
 // ---------------------------------------------------------------------------
 
 interface ErgastResult {
@@ -110,8 +366,7 @@ function isFinished(status: string, positionText: string): boolean {
   // Ergast marks classified finishers with a numeric positionText — this
   // includes drivers flagged "Lapped" or finishing with "+N laps" status.
   // DNF/DNS get letter codes (R retired, W withdrawn, D/E/F/N etc.).
-  if (/^\d+$/.test(positionText)) return true;
-  return false;
+  return /^\d+$/.test(positionText);
 }
 
 function ergastToClassification(results: ErgastResult[]): {
@@ -156,8 +411,8 @@ async function fetchErgastRound(season: number, round: number, kind: "results" |
   const res = await fetch(url, { headers: { "User-Agent": "pick-the-grid-results-worker/1.0" } });
   if (res.status === 429 || !res.ok) return null;
   const data: Json = await res.json();
-  const mr = (kind === "results" ? data.MRData : data.MRData) as Json;
-  const table = (kind === "results" ? mr.RaceTable : mr.SprintTable) as Json | undefined;
+  const mr = data.MRData as Json | undefined;
+  const table = (kind === "results" ? mr?.RaceTable : mr?.SprintTable) as Json | undefined;
   if (!table) return null;
   const races = table.Races as Json[] | undefined;
   if (!races || races.length === 0) return null;
@@ -195,15 +450,16 @@ async function syncF1Race(
   const { classification, fastestLap, dnf, dns } = ergastToClassification(raceResults);
 
   let sprintClassification: ClassificationEntry[] | null = null;
-  let sprintDnf: string[] = [];
-  let sprintDns: string[] = [];
-  if (race.has_sprint) {
+  let sprintFlagNeedsHeal = false;
+  // Sprint self-heal: also try the sprint classification on the first sync
+  // of a race whose sprint flag has not been set — sprint weekends missed by
+  // the calendar get captured here instead.
+  const wantSprint = race.has_sprint || !hasRow;
+  if (wantSprint) {
     const sprintResults = await fetchErgastRound(season, race.round, "sprint");
     if (sprintResults && sprintResults.length > 0) {
-      const s = ergastToClassification(sprintResults);
-      sprintClassification = s.classification;
-      sprintDnf = s.dnf;
-      sprintDns = s.dns;
+      sprintClassification = ergastToClassification(sprintResults).classification;
+      sprintFlagNeedsHeal = !race.has_sprint;
     }
   }
 
@@ -229,7 +485,14 @@ async function syncF1Race(
       new Set([...(a ?? [])]).size === new Set(b).size && [...(a ?? [])].every((d) => b.includes(d));
     const sameDnf = sameSet(row.dnf_driver_ids as string[] | null, dnf);
     const sameDns = sameSet(row.dns_driver_ids as string[] | null, dns.length ? dns : []);
-    if (sameOrder && rowFastest === fastestLap && sameDnf && sameDns) {
+    const dbSprint = (row as Json).sprint_classification as ClassificationEntry[] | null;
+    const sameSprint =
+      (!!dbSprint) === (!!sprintClassification) &&
+      (!sprintClassification ||
+        (Array.isArray(dbSprint) &&
+          dbSprint.length === sprintClassification.length &&
+          dbSprint.every((e, i) => e.driverId === sprintClassification[i].driverId)));
+    if (sameOrder && rowFastest === fastestLap && sameDnf && sameDns && sameSprint && !sprintFlagNeedsHeal) {
       return { action: "skip", detail: "already in sync" };
     }
   }
@@ -245,13 +508,14 @@ async function syncF1Race(
   await sbFetch(env, "PATCH", `races?id=eq.${race.id}`, {
     status: "completed",
     winner: classification.find((e) => e.position === 1)?.driverId ?? null,
+    ...(sprintFlagNeedsHeal ? { has_sprint: true } : {}),
   });
 
   return { action: hasRow ? "updated" : "inserted", detail: `P1 ${classification[0]?.driverId}` };
 }
 
 // ---------------------------------------------------------------------------
-// MotoGP — Pulselive (unofficial motogp.com backend)
+// Results — MotoGP (Pulselive)
 // ---------------------------------------------------------------------------
 
 // Map real rider names to the app's rider ids (expo/constants/motogp-data.ts).
@@ -273,15 +537,10 @@ const MOTOGP_NAME_TO_ID: Record<string, string> = {
   "fermin aldeguer": "FER",
   "somkiat chantra": "MOR",
   "miguel oliveira": "ROO",
+  "raul fernandez": "AUG",
+  "enea bastianini": "GAR",
+  "jack miller": "NEU",
 };
-
-function normalizeName(name: string): string {
-  return name
-    .normalize("NFD")
-    .replace(/[\u0300-\u036f]/g, "")
-    .toLowerCase()
-    .trim();
-}
 
 async function syncMotoGPRace(
   env: Env,
@@ -295,7 +554,8 @@ async function syncMotoGPRace(
       return { action: "skip", detail: "race not finished yet" };
     }
 
-    // Find the event by matching the country in the event name.
+    // Find the event: prefer an exact race-day match (robust against sponsor
+    // naming), fall back to the location inside the event name.
     const season = startUtc.getUTCFullYear();
     const eventsRes = await fetch(
       `https://api.motogp.pulselive.com/motogp/v1/events?seasonYear=${season}&test=false`,
@@ -304,10 +564,12 @@ async function syncMotoGPRace(
     if (!eventsRes.ok) return { action: "skip", detail: `events ${eventsRes.status}` };
     const events = (await eventsRes.json()) as Json[];
     const needle = normalizeName(race.location);
-    const event = events.find((e) => {
-      const hay = normalizeName(`${e.name ?? ""} ${e.additional_name ?? ""}`);
-      return hay.includes(needle);
-    });
+    const event =
+      events.find((e) => String(e.date_end ?? "").slice(0, 10) === race.race_date) ??
+      events.find((e) => {
+        const hay = normalizeName(`${e.name ?? ""} ${e.additional_name ?? ""}`);
+        return hay.includes(needle);
+      });
     if (!event) return { action: "skip", detail: "event not found at source" };
     const eventId = event.id as string;
 
@@ -360,12 +622,12 @@ async function syncMotoGPRace(
     const dnf = classification.filter((e) => e.status !== "finished").map((e) => e.driverId);
 
     let sprintClassification: ClassificationEntry[] | null = null;
-    let sprintDnf: string[] = [];
-    if (race.has_sprint && sprintSession) {
+    // Sprint self-heal: capture the sprint whenever the source has a session,
+    // even if the race row's sprint flag was never set.
+    if (sprintSession) {
       const scls = await fetchClass(sprintSession.id as string);
       if (scls && scls.length > 0) {
         sprintClassification = scls.map(toEntry);
-        sprintDnf = sprintClassification.filter((e) => e.status !== "finished").map((e) => e.driverId);
       }
     }
 
@@ -393,6 +655,7 @@ async function syncMotoGPRace(
     await sbFetch(env, "PATCH", `races?id=eq.${race.id}`, {
       status: "completed",
       winner: classification.find((e) => e.position === 1)?.driverId ?? null,
+      ...(sprintClassification && !race.has_sprint ? { has_sprint: true } : {}),
     });
     return { action: "updated", detail: `P1 ${classification[0]?.driverId}` };
   } catch (e) {
@@ -426,6 +689,25 @@ async function runSync(env: Env, series: "f1" | "motogp" | "all"): Promise<Respo
   return json({ ok: summary.error.length === 0, at: now.toISOString(), ...summary });
 }
 
+async function handleCron(
+  request: Request,
+  env: Env,
+  run: (env: Env, body: string) => Promise<Response>,
+): Promise<Response> {
+  const body = await request.text();
+  const valid = await verifyCronSignature(env.CRON_SECRET, body, request.headers.get("X-Rork-Cron-Signature"));
+  if (!valid) return json({ error: "unauthorized" }, 401);
+  return run(env, body);
+}
+
+async function handleOps(request: Request, env: Env, run: (env: Env) => Promise<Response>): Promise<Response> {
+  const auth = request.headers.get("Authorization") ?? "";
+  if (auth !== `Bearer ${env.SUPABASE_SERVICE_KEY}`) {
+    return json({ error: "unauthorized" }, 401);
+  }
+  return run(env);
+}
+
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     if (request.method === "OPTIONS") return new Response(null, { status: 204 });
@@ -449,27 +731,34 @@ export default {
     }
 
     if (url.pathname === "/cron/sync-results") {
-      const body = await request.text();
-      const valid = await verifyCronSignature(env.CRON_SECRET, body, request.headers.get("X-Rork-Cron-Signature"));
-      if (!valid) return json({ error: "unauthorized" }, 401);
-
-      const payload: Json = body ? (JSON.parse(body) as Json) : {};
-      const series = (payload.series as "f1" | "motogp" | "all") || "all";
-      return runSync(env, series);
+      return handleCron(request, env, (e, body) => {
+        let payload: Json = {};
+        try {
+          payload = JSON.parse(body || "{}") as Json;
+        } catch {}
+        const series = (payload.series as "f1" | "motogp" | "all") || "all";
+        return runSync(e, series);
+      });
     }
 
-    // Ops trigger: same sync, authenticated with the Supabase service key.
+    if (url.pathname === "/cron/sync-schedule") {
+      return handleCron(request, env, (e) => runScheduleSync(e));
+    }
+
+    // Ops triggers: authenticated with the Supabase service key.
     if (url.pathname === "/sync-results" && request.method === "POST") {
-      const auth = request.headers.get("Authorization") ?? "";
-      if (auth !== `Bearer ${env.SUPABASE_SERVICE_KEY}`) {
-        return json({ error: "unauthorized" }, 401);
-      }
-      let series: "f1" | "motogp" | "all" = "all";
-      try {
-        const payload = (await request.json()) as Json;
-        if (payload && typeof payload.series === "string") series = payload.series as typeof series;
-      } catch {}
-      return runSync(env, series);
+      return handleOps(request, env, async (e) => {
+        let series: "f1" | "motogp" | "all" = "all";
+        try {
+          const payload = (await request.json()) as Json;
+          if (payload && typeof payload.series === "string") series = payload.series as typeof series;
+        } catch {}
+        return runSync(e, series);
+      });
+    }
+
+    if (url.pathname === "/sync-schedule" && request.method === "POST") {
+      return handleOps(request, env, runScheduleSync);
     }
 
     return json({ error: "not_found" }, 404);

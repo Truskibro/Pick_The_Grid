@@ -36,6 +36,12 @@
       "payload": {
         "series": "all"
       }
+    },
+    {
+      "name": "sync-season-schedule",
+      "schedule": "23 5 * * *",
+      "target": "https://0gh0lza74yba9xaelm3uk-results-worker.rork.live/cron/sync-schedule",
+      "payload": {}
     }
   ]
 }
