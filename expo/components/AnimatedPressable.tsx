@@ -21,6 +21,10 @@ const OUTER_ONLY_KEYS = new Set<string>([
   'flex', 'flexGrow', 'flexShrink', 'flexBasis', 'alignSelf',
   'position', 'top', 'left', 'right', 'bottom', 'start', 'end',
   'zIndex', 'elevation', 'width', 'maxWidth', 'maxHeight',
+  // Visual-only properties that callers animate with Animated values must
+  // stay on the outer Animated.View: the inner layer is a plain Pressable,
+  // which cannot resolve Animated nodes (crashes transform validation).
+  'opacity', 'transform',
 ]);
 
 /** Fixed-size props are safe on both layers (no percentage-of-parent traps). */
@@ -91,9 +95,17 @@ export default function AnimatedPressable({
   }, [haptic, onPress]);
 
   const { outer, inner } = splitStyle(style);
+  const outerTransform = Array.isArray((outer as Record<string, unknown>).transform)
+    ? ((outer as Record<string, unknown>).transform as ViewStyle['transform'])
+    : [];
 
   return (
-    <Animated.View style={[outer, { transform: [{ scale }] }]}>
+    <Animated.View
+      style={[
+        outer,
+        { transform: [...(outerTransform ?? []), { scale }] as ViewStyle['transform'] },
+      ]}
+    >
       <Pressable
         style={inner}
         onPressIn={handlePressIn}
